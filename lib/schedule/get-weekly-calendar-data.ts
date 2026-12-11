@@ -29,8 +29,9 @@ function getShiftLabel(shift: "day" | "night"): "日勤" | "夜勤" {
 
 export async function getWeeklyCalendarData(baseDate?: string, verifiedClient?: SupabaseClient): Promise<WeeklyCalendarData> {
   noStore()
-  const supabase = verifiedClient ?? (await getScheduleErpSession())?.client
-  if (!supabase) throw new Error("ERP認証が必要です")
+  const client = verifiedClient ?? (await getScheduleErpSession())?.client
+  if (!client) throw new Error("ERP認証が必要です")
+  const supabase: SupabaseClient = client
   const { start, startYmd, endYmd } = getWeekRange(baseDate)
   const weekDays = buildWeekDays(start)
 
