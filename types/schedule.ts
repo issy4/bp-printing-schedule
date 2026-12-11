@@ -58,6 +58,7 @@ export type ScheduleBlockRow = {
   manual_mq_enabled?: boolean
   manual_linked_order_number?: string | null
   manual_cancelled_at?: string | null
+  print_item_created_at?: string
   print_item_updated_at?: string
 
   dtp_completed: boolean | null
