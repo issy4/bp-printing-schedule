@@ -48,7 +48,7 @@ export async function GET(request: NextRequest) {
       const filters = fields.map(field => `${field}.ilike.*${safe}*`)
       if (manual && safe === "手動") filters.push("manual_kind.not.is.null")
       let query = supabase.from("vw_schedule_blocks_with_details")
-        .select(manual ? columns+",manual_kind" : columns)
+        .select(manual ? columns+",manual_kind,manual_linked_order_number" : columns)
         .or(filters.join(","))
       if (scope === "unassigned") query = query.eq("block_status", "unassigned")
       if (scope === "assigned") query = query.neq("block_status", "unassigned")

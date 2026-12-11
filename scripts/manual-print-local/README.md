@@ -1,56 +1,41 @@
-# ローカル限定の手動印刷案件テスト
+# ローカル限定：片面印刷・刷り込み・受注番号の追加テスト
 
-## 対象・禁止事項
-- 本番および bp-erp-pro-test の Data API・Auth・DB は変更しない。
-- 本番のデータ・社員情報・APIキーは使用しない。新しいローカル Supabase のみ使用。
-- 本番接続のある既存チェックアウトを使わない。新しい空フォルダへ clone。
-- Docker Desktop の Linux コンテナ、Node 22 以上、Git、pnpm、Supabase CLI が必要。
-- Supabase CLI のローカル起動には Docker イメージの取得が必要。既存のローカル Supabase が標準ポートを利用中なら中止し、既存環境を勝手に停止しない。
-- スクリプトは特定のローカル Docker コンテナ、ポート、空の DB を確認する。クラウドへの link、db push、db reset、既存データの削除は禁止。
-- テスト用のスキーマは bp-erp-pro-test の必要部分と既存の実装から作った縮小モデル。RLS は印刷工程へのアクセス条件を再現するが、ERP全体のスキーマやアプリではない。
+本番および bp-erp-pro-test への接続・書き込みは禁止。既存のローカル検証データも削除せず、新規専用プロジェクト manual-print-side-local-20261211 を作る。既存の手動印刷検証サーバーは Ctrl+C で終了し、旧専用 Supabase をそのフォルダで通常の stop で停止する（--all、--no-backup、reset、link、db push は使用しない）。
 
-## Windows PowerShell
-まず `docker version`、`supabase --version`、`node --version`、`pnpm --version` を確認。
-Docker Desktop を起動し、対象ブランチを新しい空フォルダに clone する。
+Windows PowerShell（既存の検証アプリ・ツールを再利用）:
 
 ```powershell
-Set-Location $HOME
-git clone --branch feature/manual-print-jobs-20261211 --single-branch https://github.com/issy4/bp-printing-schedule.git manual-print-app-20261211
 Set-Location "$HOME\manual-print-app-20261211"
-pnpm install --frozen-lockfile
+git fetch origin feature/manual-print-order-side-20261211:refs/remotes/origin/feature/manual-print-order-side-20261211
+git switch --track origin/feature/manual-print-order-side-20261211
+node .\node_modules\typescript\bin\tsc --noEmit
+if ($LASTEXITCODE -ne 0) { throw "型検査失敗" }
+node --experimental-strip-types .\scripts\manual-print-local\test-unassigned-order.mjs
+if ($LASTEXITCODE -ne 0) { throw "並び順検査失敗" }
 node --check .\scripts\manual-print-local\run-local.mjs
+if ($LASTEXITCODE -ne 0) { throw "構文検査失敗" }
+$cli = "$HOME\manual-print-tools-20261211\node_modules\.bin\supabase.cmd"
+Set-Location "$HOME\manual-print-local-20261211"
+& $cli stop
+$localDir = "$HOME\manual-print-side-local-20261211"
+if (Test-Path $localDir) { throw "専用フォルダが既に存在。中止" }
+New-Item -ItemType Directory -Path $localDir | Out-Null
+Set-Location $localDir
+& $cli init
+Select-String .\supabase\config.jsonc -Pattern '"project_id": "manual-print-side-local-20261211"'
+# 上記の project_id が完全一致したことを確認してから:
+& $cli start
+& $cli status -o json | node "$HOME\manual-print-app-20261211\scripts\manual-print-local\run-local.mjs" LOCAL_ONLY_MANUAL_PRINT_SIDE
 ```
 
-新しいローカル DB の設定用ディレクトリを作る（既存の場合は中止）。
-```powershell
-Set-Location $HOME
-if (Test-Path ".\manual-print-local-20261211") { throw "検証フォルダが既にあります。中止してください。" }
-New-Item -ItemType Directory ".\manual-print-local-20261211" | Out-Null
-Set-Location ".\manual-print-local-20261211"
-supabase init
-supabase start
-```
-CLI の local project_id は manual-print-local-20261211 とする。デフォルトポートを使用。
-CLI の出力に含まれるローカルキー・接続情報をチャットへ貼らない。
-```powershell
-supabase status -o json | node "$HOME\manual-print-app-20261211\scripts\manual-print-local\run-local.mjs" LOCAL_ONLY_MANUAL_PRINT
-```
-出力は PASS / STOP / LOCAL_REAL_AUTH_HTTP_VERIFIED の結果行のみ共有。
-スクリプトは初回の新規空 DB 専用で、再実行時は既存スキーマを上書きしない。
+APIキーや接続文字列を表示・共有しない。結果は PASS / STOP / LOCAL_ORDER_SIDE_HTTP_VERIFIED の行のみ共有。失敗時は再実行・DB削除をせず原因を調査する。
 
-## 自動検証
-- 専用ローカル Docker / DB / API の照合、9機種・13勤務枠
-- 実際のローカル Auth サインイン、社員セッション確認、アプリの実 HTTP 認証Cookie発行
-- 未認証/別オリジンの書き込み拒否
-- 直接割当、未割当、再送重複防止、無効勤務区分拒否
-- 無償MQ拒否、有償MQ、既存の割当 API、横断検索
-- 編集、古い版からの更新拒否、専用取消と汎用取消拒否
-- 作業時間実績、完了後の関連付け、MQ二重計上防止
-- ログアウト、失効した Auth セッション拒否
+## 追加試験
+- 実際のローカル Auth と HTTP：未認証の受注検索拒否、完全一致検索、複数候補、存在しない番号・不正形式
+- 片面印刷（表・裏）と刷り込み：同一受注番号、独立した予定行、未割当の新規登録順、10号機割当
+- MQ二重計上・不正な印刷面・不明な受注番号の拒否
+- 既存機能の回帰試験：旧6作業区分の代表例、割当・編集・取消、MQ、実績、ログアウト
 
-## 実画面
-自動検証合格後に `http://127.0.0.1:3312/` から「印刷スケジュールを開く」。
-ローカル専用の親画面が既存の nonce/送信元確認付き ERP 認証ハンドシェイクを再現する。実際の ERP 本体の画面ではない。
-JET の色校を登録、POD の束見本を未割当に登録→ドラッグ、青背景、作業名/依頼者/予定時間、検索、編集、MQ、取消、ログアウトを確認。
-作業終了時は Ctrl+C。専用ローカル Supabase の停止は専用フォルダで `supabase stop` のみ。他プロジェクトの停止、--all、--no-backup は行わない。
-現時点のリモート検証は SQL リハーサルと Vercel ビルドまで。ローカル実行結果はまだ未取得。
+ブラウザ試験用URLは http://127.0.0.1:3312/ を直接入力。架空の受注番号 99999999999901（単一候補）または 99999999999902（複数候補）を使用する。7号機・10号機に表/裏を割当、刷り込み追加、受注番号表示、検索、MQ対象外、未割当順を確認する。
+
+SQLリハーサルはクラウドのテストDBでトランザクション内のみ実行済み。実認証・ブラウザ試験は未実施。本番反映は別途承認後。

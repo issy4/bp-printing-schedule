@@ -57,6 +57,7 @@ export type ScheduleBlockRow = {
   print_item_note: string | null
   // Populated only after the manual job database migration.
   manual_kind?: string | null
+  manual_side?: "front" | "back" | null
   manual_requester?: string | null
   manual_estimated_minutes?: number | null
   manual_mq_enabled?: boolean

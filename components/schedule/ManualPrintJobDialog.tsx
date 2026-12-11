@@ -14,7 +14,8 @@ type Props = {
   onClose: () => void
   onSaved: (result: { item_id: string; block_id?: string }, date: string | null, unassigned: boolean) => void
 }
-const kinds = ["色校","束見本","試し刷り","サンプル制作","社内作業","その他"]
+const kinds = ["色校","束見本","試し刷り","サンプル制作","社内作業","片面印刷","刷り込み","その他"]
+type OrderCandidate = { id: string; name: string; customer: string }
 const fieldClass = "w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"
 function Field({ label, required = false, children }: { label: string; required?: boolean; children: React.ReactNode }) {
   return <label className="grid gap-1 text-sm font-medium"><span>{label}{required && <span className="ml-1 font-semibold text-red-600">（必須）</span>}</span>{children}</label>
@@ -43,6 +44,46 @@ export default function ManualPrintJobDialog({ editor, machines, defaultDate, on
   const [note, setNote] = React.useState(block?.block_note ?? block?.print_item_note ?? "")
   const [paid, setPaid] = React.useState(block?.manual_mq_enabled ?? false)
   const [linkedOrder, setLinkedOrder] = React.useState(block?.manual_linked_order_number ?? "")
+  const [side, setSide] = React.useState(block?.manual_side ?? "")
+  const [verifiedOrder, setVerifiedOrder] = React.useState(block?.manual_linked_order_number ?? "")
+  const [lookupBusy, setLookupBusy] = React.useState(false)
+  const lookupRef = React.useRef(false)
+  const [candidates, setCandidates] = React.useState<OrderCandidate[]>([])
+  const [lookupMessage, setLookupMessage] = React.useState("")
+  function changeOrder(value: string) {
+    setLinkedOrder(value)
+    setVerifiedOrder("")
+    setCandidates([])
+    setLookupMessage("")
+    if (value.trim()) setPaid(false)
+  }
+  function chooseOrder(order: string, candidate: OrderCandidate) {
+    setName(candidate.name.slice(0,200))
+    setCustomer(candidate.customer.slice(0,120))
+    setVerifiedOrder(order)
+    setCandidates([])
+    setPaid(false)
+    setLookupMessage(candidate.customer ? "受注情報を取得しました。" : "品名を取得しました。得意先は必要に応じて入力してください。")
+  }
+  async function lookupOrder() {
+    if (lookupRef.current || busyRef.current) return
+    const order = linkedOrder.trim()
+    if (!/^\d{1,20}$/.test(order)) { setLookupMessage("受注番号は数字1～20桁で入力してください"); return }
+    lookupRef.current=true
+    setLookupBusy(true)
+    setVerifiedOrder("")
+    setCandidates([])
+    setLookupMessage("")
+    try {
+      const res = await fetch("/api/schedule/manual-jobs?order="+encodeURIComponent(order),{cache:"no-store"})
+      const result = await res.json()
+      if (!res.ok || result.order !== order || !Array.isArray(result.candidates) || !result.candidates.length)
+        throw new Error(result.error ?? "受注情報の取得に失敗しました")
+      if (result.candidates.length === 1) chooseOrder(order,result.candidates[0])
+      else {setCandidates(result.candidates);setLookupMessage("同じ受注番号に複数の案件があります。対象を選択してください。")}
+    } catch(e) {setLookupMessage(e instanceof Error ? e.message : "受注情報の取得に失敗しました")}
+    finally {lookupRef.current=false;setLookupBusy(false)}
+  }
   const [destination, setDestination] = React.useState("")
   const [date, setDate] = React.useState(defaultDate)
   const [busy, setBusy] = React.useState(false)
@@ -53,7 +94,7 @@ export default function ManualPrintJobDialog({ editor, machines, defaultDate, on
     (block?.actual_work_minutes ?? 0)>0 || block?.block_status==="completed")
 
   async function save(action: "create" | "edit" | "cancel" | "link") {
-    if (busyRef.current) return
+    if (busyRef.current || lookupRef.current) return
     setError("")
     try {
       let payload: Record<string, unknown> = {}
@@ -65,10 +106,12 @@ export default function ManualPrintJobDialog({ editor, machines, defaultDate, on
         payload = { linked_order: linkedOrder.trim() }
       } else {
         if (!name.trim() || !kinds.includes(kind)) throw new Error("作業区分と品名を入力してください")
-        payload = {kind, name: name.trim(), customer, requester, size, note,
+        if (kind==="片面印刷" && !["front","back"].includes(side)) throw new Error("印刷面を指定してください")
+        if (linkedOrder.trim() && verifiedOrder!==linkedOrder.trim()) throw new Error("受注情報を取得し、対象案件を確認してください")
+        payload = {kind, name: name.trim(), customer, requester, size, note, side:kind==="片面印刷"?side:null,
           front: numberOrNull(front,0,20), back: numberOrNull(back,0,20),
           count: numberOrNull(count,1,100000000), minutes: numberOrNull(minutes,1,10080),
-          paid: paid && !linkedOrder, linked_order: linkedOrder || null}
+          paid: paid && !linkedOrder.trim(), linked_order: linkedOrder.trim() || null}
         if (action === "create") {
           if (destination && (!target || !date)) throw new Error("印刷機と予定日を指定してください")
           Object.assign(payload, {machine_id: target?.machine_id ?? null, date: target ? date : null, shift: target?.shift_category ?? null})
@@ -97,7 +140,7 @@ export default function ManualPrintJobDialog({ editor, machines, defaultDate, on
       <DialogContent className="z-[110] max-h-[90vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>{mode==="create" ? "手動案件登録" : mode==="link" ? "正式受注との関連付け" : "手動案件の編集"}</DialogTitle>
-          <DialogDescription>受注番号のない作業を印刷工程で管理します。基幹の受注データは変更しません。</DialogDescription>
+          <DialogDescription>受注番号のない作業や正式受注の追加工程を管理します。基幹の受注データは変更しません。</DialogDescription>
         </DialogHeader>
         <form className="grid gap-3" onSubmit={e => {e.preventDefault(); void save(mode)}}>
           {mode==="link" ? <>
@@ -105,11 +148,18 @@ export default function ManualPrintJobDialog({ editor, machines, defaultDate, on
             <Field label="関連受注番号" required><Input value={linkedOrder} onChange={e=>setLinkedOrder(e.target.value)} maxLength={20} inputMode="numeric" required disabled={busy}/></Field>
             <p className="rounded border bg-slate-50 p-3 text-sm">この作業のMQが正式受注に含まれる場合に関連付けてください。作業履歴は残り、手動案件のMQは集計対象外になります。</p>
           </> : <>
-            <fieldset disabled={busy || locked} className="grid gap-3">
+            <fieldset disabled={busy || locked || lookupBusy} className="grid gap-3">
+              <div className="grid gap-2">
+                <Field label="受注番号（任意）"><div className="flex gap-2"><Input value={linkedOrder} onChange={e=>changeOrder(e.target.value)} maxLength={20} inputMode="numeric" placeholder="受注番号を入力" onKeyDown={e=>{if(e.key==="Enter"){e.preventDefault();void lookupOrder()}}}/><Button type="button" variant="outline" disabled={lookupBusy || !linkedOrder.trim()} onClick={()=>void lookupOrder()}>{lookupBusy?"検索中…":"受注情報取得"}</Button></div></Field>
+                {lookupMessage && <p role="status" className="text-xs text-slate-700">{lookupMessage}</p>}
+                {candidates.map(c=><Button key={c.id} type="button" variant="outline" className="h-auto justify-start whitespace-normal text-left" onClick={()=>chooseOrder(linkedOrder.trim(),c)}>{c.name || "品名なし"} ／ {c.customer || "得意先未確認"}</Button>)}
+                {linkedOrder.trim() && <p className="text-xs text-blue-700">受注番号付きの追加工程はMQ集計対象外です。</p>}
+              </div>
               <div className="grid gap-3 sm:grid-cols-[1fr_2fr]">
                 <Field label="作業区分" required><select required className={fieldClass} value={kind} onChange={e=>setKind(e.target.value)}>{kinds.map(k=><option key={k}>{k}</option>)}</select></Field>
                 <Field label="品名・作業名" required><Input value={name} onChange={e=>setName(e.target.value)} maxLength={200} required placeholder="例：会社案内 色校"/></Field>
               </div>
+              {kind==="片面印刷" && <Field label="印刷面" required><select required className={fieldClass} value={side} onChange={e=>setSide(e.target.value)}><option value="">選択してください</option><option value="front">表面</option><option value="back">裏面</option></select></Field>}
               <div className="grid grid-cols-2 gap-3">
                 <Field label="得意先"><Input value={customer} onChange={e=>setCustomer(e.target.value)} maxLength={120}/></Field>
                 <Field label="依頼者"><Input value={requester} onChange={e=>setRequester(e.target.value)} maxLength={100}/></Field>
@@ -140,7 +190,7 @@ export default function ManualPrintJobDialog({ editor, machines, defaultDate, on
           <div className="flex flex-wrap items-center justify-end gap-2">
             {mode==="edit" && !locked && <Button type="button" variant="destructive" disabled={busy} className="mr-auto" onClick={()=>void save("cancel")}>案件取消</Button>}
             <Button type="button" variant="outline" disabled={busy} onClick={onClose}>閉じる</Button>
-            <Button type="submit" disabled={busy || (mode==="edit" && locked)}>{busy ? "保存中…" : mode==="create" ? "登録する" : mode==="link" ? "関連付ける" : "保存する"}</Button>
+            <Button type="submit" disabled={busy || lookupBusy || (mode==="edit" && locked)}>{busy ? "保存中…" : mode==="create" ? "登録する" : mode==="link" ? "関連付ける" : "保存する"}</Button>
           </div>
         </form>
       </DialogContent>
