@@ -12,6 +12,9 @@ export type ScheduleBlockRow = {
   sequence_no: number | null
   planned_print_count: number | null
   block_note: string | null
+  actual_start_at: string | null
+  actual_end_at: string | null
+  actual_work_minutes: number | null
 
   // MQは基幹の親印刷指示（または手動作成した明細）単位で一度だけ計上
   mq_key?: string | null
@@ -45,6 +48,7 @@ export type ScheduleBlockRow = {
   color_front: number | null
   color_back: number | null
   color_note: string | null
+  has_special_color: boolean | null
   print_count: number | null
   press_count: number
   imposition: string | null
