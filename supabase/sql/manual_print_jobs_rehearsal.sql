@@ -56,7 +56,25 @@ BEGIN
   PERFORM public.manage_manual_print_job('create',v_unassigned,NULL,jsonb_set(v_data,'{shift}','"night"'));
   RAISE EXCEPTION 'invalid shift accepted';
  EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
- v_result:=public.manage_manual_print_job('create',v_unassigned,NULL,'{"kind":"束見本","name":"TEST ONLY sample"}');
+ BEGIN
+  UPDATE public.schedule_blocks SET status='canceled' WHERE print_unit_id=v_unit;
+  RAISE EXCEPTION 'generic cancellation bypass accepted';
+ EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+ BEGIN
+  DELETE FROM public.schedule_blocks WHERE print_unit_id=v_unit;
+  RAISE EXCEPTION 'physical delete accepted';
+ EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+ BEGIN
+  UPDATE public.schedule_blocks SET shift_category='night' WHERE print_unit_id=v_unit;
+  RAISE EXCEPTION 'invalid shift change accepted';
+ EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+  v_result:=public.manage_manual_print_job('create',v_unassigned,NULL,'{"kind":"束見本","name":"TEST ONLY sample"}');
+ -- Drag/unassign uses existing authenticated block update.
+ UPDATE public.schedule_blocks SET machine_id=v_machine,scheduled_date='2026-12-14',shift_category='day',status='assigned'
+ WHERE print_unit_id IN (SELECT id FROM public.print_units WHERE print_item_id=v_unassigned);
+ IF NOT EXISTS(SELECT 1 FROM public.vw_schedule_blocks_with_details WHERE print_item_id=v_unassigned AND block_status='assigned') THEN RAISE EXCEPTION 'existing assignment failed'; END IF;
+ UPDATE public.schedule_blocks SET machine_id=NULL,scheduled_date=NULL,shift_category=NULL,status='unassigned'
+ WHERE print_unit_id IN (SELECT id FROM public.print_units WHERE print_item_id=v_unassigned);
  IF (SELECT count(*) FROM public.vw_schedule_blocks_with_details WHERE print_item_id=v_unassigned AND block_status='unassigned' AND machine_id IS NULL)<>1 THEN RAISE EXCEPTION 'unassigned creation failed'; END IF;
  BEGIN
   PERFORM public.manage_manual_print_job('edit','5e969257-0e85-45f5-a021-4746261039a1',now(),'{"kind":"色校","name":"forbidden"}');
@@ -78,8 +96,20 @@ BEGIN
   PERFORM public.set_schedule_mq_manual('item:'||v_id::text,100);
   RAISE EXCEPTION 'linked MQ write accepted';
  EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+ -- Completed manual work can be linked without editing its work history.
+ UPDATE public.print_units SET printing_completed=true WHERE print_item_id=v_unassigned;
+ PERFORM public.manage_manual_print_job('link',v_unassigned,(SELECT updated_at FROM public.print_items WHERE id=v_unassigned),'{"linked_order":"99999999999901"}');
+ IF NOT EXISTS(SELECT 1 FROM public.print_items WHERE id=v_unassigned AND manual_linked_order_number='99999999999901' AND NOT manual_mq_enabled) THEN RAISE EXCEPTION 'completed link failed'; END IF;
+ BEGIN
+  PERFORM public.manage_manual_print_job('cancel',v_unassigned,(SELECT updated_at FROM public.print_items WHERE id=v_unassigned),'{}');
+  RAISE EXCEPTION 'completed cancellation accepted';
+ EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
  PERFORM public.manage_manual_print_job('cancel',v_id,v_updated,'{}');
  IF EXISTS(SELECT 1 FROM public.vw_schedule_blocks_with_details WHERE print_item_id=v_id) OR NOT EXISTS(SELECT 1 FROM public.print_items WHERE id=v_id AND manual_cancelled_at IS NOT NULL) THEN RAISE EXCEPTION 'cancel visibility or audit failed'; END IF;
+ BEGIN
+  UPDATE public.schedule_blocks SET status='assigned' WHERE print_unit_id=v_unit;
+  RAISE EXCEPTION 'canceled job reactivation accepted';
+ EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
 END $test$;
 RESET ROLE;
 SELECT 'MANUAL_JOBS_SQL_REHEARSAL_PASS' AS result,'synthetic JWT claims; no live HTTP authentication' AS scope;
