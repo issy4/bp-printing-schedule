@@ -16,8 +16,8 @@ type Props = {
 }
 const kinds = ["色校","束見本","試し刷り","サンプル制作","社内作業","その他"]
 const fieldClass = "w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
-  return <label className="grid gap-1 text-sm font-medium">{label}{children}</label>
+function Field({ label, required = false, children }: { label: string; required?: boolean; children: React.ReactNode }) {
+  return <label className="grid gap-1 text-sm font-medium"><span>{label}{required && <span className="ml-1 font-semibold text-red-600">（必須）</span>}</span>{children}</label>
 }
 function numberOrNull(value: string, min: number, max: number) {
   if (!value.trim()) return null
@@ -102,13 +102,13 @@ export default function ManualPrintJobDialog({ editor, machines, defaultDate, on
         <form className="grid gap-3" onSubmit={e => {e.preventDefault(); void save(mode)}}>
           {mode==="link" ? <>
             <p className="text-sm font-semibold">{block?.product_name}</p>
-            <Field label="関連受注番号"><Input value={linkedOrder} onChange={e=>setLinkedOrder(e.target.value)} maxLength={20} inputMode="numeric" required disabled={busy}/></Field>
+            <Field label="関連受注番号" required><Input value={linkedOrder} onChange={e=>setLinkedOrder(e.target.value)} maxLength={20} inputMode="numeric" required disabled={busy}/></Field>
             <p className="rounded border bg-slate-50 p-3 text-sm">この作業のMQが正式受注に含まれる場合に関連付けてください。作業履歴は残り、手動案件のMQは集計対象外になります。</p>
           </> : <>
             <fieldset disabled={busy || locked} className="grid gap-3">
               <div className="grid gap-3 sm:grid-cols-[1fr_2fr]">
-                <Field label="作業区分（必須）"><select className={fieldClass} value={kind} onChange={e=>setKind(e.target.value)}>{kinds.map(k=><option key={k}>{k}</option>)}</select></Field>
-                <Field label="品名・作業名（必須）"><Input value={name} onChange={e=>setName(e.target.value)} maxLength={200} required placeholder="例：会社案内 色校"/></Field>
+                <Field label="作業区分" required><select required className={fieldClass} value={kind} onChange={e=>setKind(e.target.value)}>{kinds.map(k=><option key={k}>{k}</option>)}</select></Field>
+                <Field label="品名・作業名" required><Input value={name} onChange={e=>setName(e.target.value)} maxLength={200} required placeholder="例：会社案内 色校"/></Field>
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <Field label="得意先"><Input value={customer} onChange={e=>setCustomer(e.target.value)} maxLength={120}/></Field>
@@ -119,7 +119,7 @@ export default function ManualPrintJobDialog({ editor, machines, defaultDate, on
                   <option value="">未割当</option>
                   {machines.map(m=><option key={m.machine_id+":"+m.shift_category} value={m.machine_id+":"+m.shift_category}>{m.machine_name} {m.shift_label}</option>)}
                 </select></Field>
-                <Field label="作業予定日"><Input type="date" value={date} onChange={e=>setDate(e.target.value)} required={!!destination} disabled={!destination}/></Field>
+                <Field label="作業予定日" required={!!destination}><Input type="date" value={date} onChange={e=>setDate(e.target.value)} required={!!destination} disabled={!destination}/></Field>
               </div> : <p className="text-xs text-slate-600">日付・機種の変更は、従来どおり予定表のドラッグ操作で行います。</p>}
               <div className="grid grid-cols-2 gap-3">
                 <Field label="用紙・サイズ"><Input value={size} onChange={e=>setSize(e.target.value)} maxLength={100} placeholder="例：A3"/></Field>
