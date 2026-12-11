@@ -2601,7 +2601,11 @@ export function ScheduleCellItem({
           onMoveDown={onMoveDown}
         />
 
-        <Cell className="font-medium">{block.manual_kind ? <span title={block.manual_linked_order_number ?? "手動案件"} className="font-bold text-blue-700">{block.manual_linked_order_number || "手動"}</span> : block.order_number ?? "-"}</Cell>
+        <Cell className="min-w-0 overflow-hidden font-medium" title={block.manual_kind ? (block.manual_linked_order_number || "手動案件") : (block.order_number ?? undefined)}>
+          <span className={`block w-full min-w-0 whitespace-normal break-all leading-tight ${block.manual_kind ? "font-bold text-blue-700" : ""}`}>
+            {block.manual_kind ? block.manual_linked_order_number || "手動" : block.order_number ?? "-"}
+          </span>
+        </Cell>
 
         <Cell title={block.product_name ?? ""} className="truncate">
           {block.product_name ?? "-"}
