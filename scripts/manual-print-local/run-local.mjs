@@ -4,6 +4,7 @@ import { readFileSync, existsSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { join } from "node:path"
 import { createServer } from "node:http"
+import { createServer as createTcpServer } from "node:net"
 import { randomUUID, randomBytes } from "node:crypto"
 import { createClient } from "@supabase/supabase-js"
 
@@ -26,6 +27,20 @@ function command(args,input) {
   const r=spawnSync("docker",args,{input,encoding:"utf8",windowsHide:true,maxBuffer:8*1024*1024})
   if(r.status!==0) throw new Error("Dedicated local Docker command failed")
   return r.stdout.trim()
+}
+function verifyDockerContext() {
+  assert(!process.env.DOCKER_HOST && !process.env.DOCKER_TLS_VERIFY,"Custom Docker endpoint rejected")
+  const current=command(["context","show"])
+  const contexts=JSON.parse(command(["context","inspect",current]))
+  const host=contexts[0]?.Endpoints?.docker?.Host??""
+  assert(host.startsWith("npipe://") || host.startsWith("unix://"),"Remote Docker context rejected")
+}
+async function requireFreePort(port) {
+  const probe=createTcpServer()
+  await new Promise((resolve,reject)=>{
+    probe.once("error",()=>reject(new Error("Local port "+port+" is already in use")))
+    probe.listen({host:"127.0.0.1",port,exclusive:true},()=>probe.close(resolve))
+  })
 }
 function verifyContainer(name,port) {
   const x=JSON.parse(command(["inspect",name]))[0]
@@ -59,6 +74,9 @@ try {
   const adminKey=status.SERVICE_ROLE_KEY??status.SECRET_KEY
   assert(typeof publicKey==="string" && typeof adminKey==="string" && publicKey!==adminKey,"Missing local keys")
   assert(api.port && db.port && api.pathname==="/" && !api.username && !api.password,"Invalid local endpoint")
+  verifyDockerContext()
+  await requireFreePort(3311)
+  await requireFreePort(3312)
   verifyContainer(dbName,Number(db.port))
   verifyContainer(gatewayName,Number(api.port))
   const localApi="http://127.0.0.1:"+api.port
@@ -97,6 +115,7 @@ try {
   const env={...process.env,NEXT_PUBLIC_SUPABASE_URL:localApi,NEXT_PUBLIC_SUPABASE_ANON_KEY:publicKey,NEXT_PUBLIC_ERP_ORIGIN:parentOrigin,NODE_ENV:"development"}
   // Never allow a remote service credential to be inherited by this test process.
   for(const k of Object.keys(env)) if(/SUPABASE.*(?:SERVICE_ROLE|SECRET|DB_PASSWORD|ACCESS_TOKEN)/i.test(k)) delete env[k]
+  delete env.NODE_OPTIONS
   app=spawn(process.execPath,[join(root,"node_modules","next","dist","bin","next"),"dev","--hostname","127.0.0.1","--port","3311"],{cwd:root,env,stdio:["ignore","ignore","ignore"],windowsHide:true})
   let ready=false
   for(let i=0;i<90;i++){
@@ -192,6 +211,10 @@ try {
   assert(oldSession.status===401||oldSession.status===403,"Revoked real session accepted")
   pass("cookie deletion and revoked Auth session rejected")
   process.stdout.write(JSON.stringify({mode:"LOCAL_REAL_AUTH_HTTP_VERIFIED",checks:checks.length,cloud_writes:0,production_changes:0})+"\n")
+  if(process.argv.includes("--http-only")){
+    app?.kill()
+    process.exit(0)
+  }
   // Start a separate local-only ERP opener for the remaining manual browser check.
   phase="local browser opener"
   const browserLogin=await client.auth.signInWithPassword({email,password})
@@ -212,7 +235,10 @@ try {
   process.on("SIGTERM",()=>{server?.close();app?.kill();process.exit(0)})
 } catch(e) {
   // Never echo CLI status, credentials, JWT, response bodies or database error payloads.
-  console.error("STOP at "+phase+": "+(e instanceof Error?e.message:"unknown error"))
+  // The script's assertions use static diagnostic messages; do not print remote/SDK exception bodies.
+  const message=e instanceof Error?e.message:"unknown error"
+  const scrubbed=message.replace(/https?:\/\/\S+/g,"[URL]").replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,"[JWT]").replace(/sb_(?:secret|publishable)_[A-Za-z0-9_-]+/g,"[KEY]")
+  console.error("STOP at "+phase+": "+scrubbed.slice(0,240))
   server?.close()
   app?.kill()
   process.exitCode=1
