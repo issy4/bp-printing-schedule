@@ -85,7 +85,32 @@ export async function getWeeklyCalendarData(baseDate?: string, verifiedClient?: 
     console.error("セル備考の取得に失敗しました:", memoError.message)
   }
 
-  let typedWeekRows = (weekRows ?? []) as ScheduleBlockRow[]
+  // Schema probe and paginated manual fetch. Null order numbers sort last in the existing
+  // unassigned query (which may already hit PostgREST's row cap), so load manual jobs separately.
+  async function getManualRows(unassigned: boolean): Promise<{ ready: boolean; rows: ScheduleBlockRow[] }> {
+    const rows: ScheduleBlockRow[] = []
+    const pageSize = 500
+    for (let from=0;;from+=pageSize) {
+      let query = supabase.from("vw_schedule_blocks_with_details").select("*").not("manual_kind","is",null)
+      query = unassigned ? query.eq("block_status","unassigned") : query.gte("scheduled_date",startYmd).lte("scheduled_date",endYmd)
+      const { data, error } = await query.order("block_id",{ascending:true}).range(from,from+pageSize-1)
+      if (error) {
+        if (from===0 && ["42703","PGRST204"].includes(error.code ?? "")) return {ready:false,rows:[]}
+        throw new Error("手動案件の取得に失敗しました")
+      }
+      const page = (data ?? []) as ScheduleBlockRow[]
+      rows.push(...page)
+      if (page.length<pageSize) break
+    }
+    return {ready:true,rows}
+  }
+  const manualUnassigned = await getManualRows(true)
+  const manualWeek = manualUnassigned.ready ? await getManualRows(false) : {ready:false,rows:[]}
+  const manualJobsAvailable = manualUnassigned.ready && manualWeek.ready
+  const mergeByBlock = (first: ScheduleBlockRow[], rest: ScheduleBlockRow[]) =>
+    [...new Map([...first,...rest].map(row=>[row.block_id,row])).values()]
+
+  let typedWeekRows = mergeByBlock((weekRows ?? []) as ScheduleBlockRow[], manualWeek.rows)
 
   // MQは schedule_blocks ではなく親印刷指示単位。
   // 別ビューで「基幹の1台目」を判定し、割当行にのみMQを表示する。
@@ -123,7 +148,7 @@ export async function getWeeklyCalendarData(baseDate?: string, verifiedClient?: 
       ...mqByUnit.get(row.print_unit_id),
     }))
   }
-  const typedUnassignedRows = (unassignedRows ?? []) as ScheduleBlockRow[]
+  const typedUnassignedRows = mergeByBlock(manualUnassigned.rows, (unassignedRows ?? []) as ScheduleBlockRow[])
 
   const machineRows: MachineRow[] = (machines ?? []).flatMap((m) => {
   const rows: MachineRow[] = []
@@ -208,5 +233,6 @@ export async function getWeeklyCalendarData(baseDate?: string, verifiedClient?: 
     machineRows,
     cells,
     unassignedBlocks: typedUnassignedRows,
+    manualJobsAvailable,
   }
 }

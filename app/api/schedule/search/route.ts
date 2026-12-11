@@ -42,21 +42,21 @@ export async function GET(request: NextRequest) {
 
   try {
     const supabase = auth.session.client
-    const filter = SEARCH_FIELDS.map((field) => `${field}.ilike.*${safe}*`).join(",")
-
-    let query = supabase
-      .from("vw_schedule_blocks_with_details")
-      .select(
-        "block_id,order_number,product_name,customer_name,part_name,unit_name,plate_size,scheduled_date,machine_id,machine_name,shift_category,block_status",
-      )
-      .or(filter)
-
-    if (scope === "unassigned") query = query.eq("block_status", "unassigned")
-    if (scope === "assigned") query = query.neq("block_status", "unassigned")
-
-    const { data, error } = await query
-      .order("block_updated_at", { ascending: false })
-      .limit(RESULT_LIMIT + 1)
+    const columns = "block_id,order_number,product_name,customer_name,part_name,unit_name,plate_size,scheduled_date,machine_id,machine_name,shift_category,block_status"
+    const run = async (manual: boolean) => {
+      const fields = manual ? [...SEARCH_FIELDS,"manual_kind","manual_requester","manual_linked_order_number"] : [...SEARCH_FIELDS]
+      const filters = fields.map(field => `${field}.ilike.*${safe}*`)
+      if (manual && safe === "手動") filters.push("manual_kind.not.is.null")
+      let query = supabase.from("vw_schedule_blocks_with_details")
+        .select(manual ? columns+",manual_kind" : columns)
+        .or(filters.join(","))
+      if (scope === "unassigned") query = query.eq("block_status", "unassigned")
+      if (scope === "assigned") query = query.neq("block_status", "unassigned")
+      return query.order("block_updated_at",{ascending:false}).limit(RESULT_LIMIT+1)
+    }
+    let result = await run(true)
+    if (result.error && ["42703","PGRST204"].includes(result.error.code ?? "")) result = await run(false)
+    const { data, error } = result
 
     if (error) {
       console.error("全案件検索に失敗:", error.message)

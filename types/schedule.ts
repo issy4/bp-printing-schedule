@@ -37,7 +37,7 @@ export type ScheduleBlockRow = {
   unit_status: "unassigned" | "assigned" | "confirmed" | "completed"
 
   print_item_id_ref: string
-  order_entry_id: string
+  order_entry_id: string | null
   source_file_id: string | null
   part_name: string
   default_machine_id: string | null
@@ -51,6 +51,14 @@ export type ScheduleBlockRow = {
   page_count: number | null
   fold_count: number | null
   print_item_note: string | null
+  // Populated only after the manual job database migration.
+  manual_kind?: string | null
+  manual_requester?: string | null
+  manual_estimated_minutes?: number | null
+  manual_mq_enabled?: boolean
+  manual_linked_order_number?: string | null
+  manual_cancelled_at?: string | null
+  print_item_updated_at?: string
 
   dtp_completed: boolean | null
   paper_stacked: boolean | null
@@ -103,4 +111,5 @@ export type WeeklyCalendarData = {
   machineRows: MachineRow[]
   cells: Record<string, WeeklyCalendarCell>
   unassignedBlocks: ScheduleBlockRow[]
+  manualJobsAvailable?: boolean
 }
