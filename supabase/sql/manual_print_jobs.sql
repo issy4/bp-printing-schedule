@@ -265,7 +265,7 @@ BEGIN
   IF v_actor IS NULL OR public.check_printing_schedule_access() IS NOT TRUE THEN
     RAISE EXCEPTION 'ERP印刷スケジュールの利用権限がありません' USING ERRCODE='42501';
   END IF;
-  IF p_action IS NULL OR p_action NOT IN ('create','edit','cancel') OR p_item_id IS NULL
+  IF p_action IS NULL OR p_action NOT IN ('create','edit','cancel','link') OR p_item_id IS NULL
      OR jsonb_typeof(p_payload) IS DISTINCT FROM 'object' THEN
     RAISE EXCEPTION '入力形式が不正です' USING ERRCODE='22023';
   END IF;
@@ -287,13 +287,127 @@ BEGIN
     END IF;
     SELECT * INTO STRICT v_unit FROM public.print_units WHERE print_item_id=p_item_id AND unit_no=1 FOR UPDATE;
     SELECT * INTO STRICT v_block FROM public.schedule_blocks WHERE print_unit_id=v_unit.id AND block_no=1 FOR UPDATE;
-    IF v_unit.printing_completed OR v_unit.status='completed' OR v_block.status IN ('completed','canceled')
+    IF v_block.status='canceled' OR (p_action<>'link' AND (
+       v_unit.printing_completed OR v_unit.status='completed' OR v_block.status='completed'
        OR v_block.actual_start_at IS NOT NULL OR v_block.actual_end_at IS NOT NULL
-       OR COALESCE(v_block.actual_work_minutes,0)>0 THEN
+       OR COALESCE(v_block.actual_work_minutes,0)>0)) THEN
       RAISE EXCEPTION '作業開始済み・完了済み・取消済みの案件は編集や取消ができません' USING ERRCODE='22023';
     END IF;
   ELSIF p_action<>'create' THEN
     RAISE EXCEPTION '手動案件が見つかりません' USING ERRCODE='22023';
+  END IF;
+
+  -- A completed proof may later become part of a formal order. Link only, without changing its work record.
+  IF p_action='link' THEN
+    IF NOT (p_payload ? 'linked_order') OR (p_payload - 'linked_order') <> '{}'::jsonb
+       OR jsonb_typeof(p_payload->'linked_order') IS DISTINCT FROM 'string' THEN
+      RAISE EXCEPTION '関連受注番号を指定してください' USING ERRCODE='22023';
+    END IF;
+    v_link:=nullif(btrim(p_payload->>'linked_order'),'');
+    IF v_link IS NULL OR v_link !~ '^[0-9]{1,20}
+    IF p_payload <> '{}'::jsonb THEN RAISE EXCEPTION '取消入力が不正です' USING ERRCODE='22023'; END IF;
+    UPDATE public.print_items SET manual_cancelled_at=now(),manual_cancelled_by=v_actor,manual_updated_by=v_actor
+      WHERE id=p_item_id RETURNING * INTO v_item;
+    -- Preserve previous date/machine in the canceled block for audit; view hides canceled manual jobs.
+    UPDATE public.schedule_blocks SET status='canceled',updated_at=now() WHERE id=v_block.id;
+    RETURN jsonb_build_object('item_id',p_item_id,'updated_at',v_item.updated_at,'canceled',true);
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM jsonb_object_keys(p_payload) k(key) WHERE k.key NOT IN
+       ('kind','name','customer','requester','size','note','front','back','count','minutes','paid','linked_order','machine_id','date','shift'))
+     OR EXISTS (SELECT 1 FROM jsonb_each(p_payload) kv(key,value)
+       WHERE kv.value <> 'null'::jsonb AND CASE
+         WHEN kv.key IN ('front','back','count','minutes') THEN jsonb_typeof(kv.value)<>'number' OR kv.value::text !~ '^[0-9]+$'
+         WHEN kv.key='paid' THEN jsonb_typeof(kv.value)<>'boolean'
+         ELSE jsonb_typeof(kv.value)<>'string' END)
+     OR (p_action='edit' AND p_payload ?| ARRAY['machine_id','date','shift']) THEN
+    RAISE EXCEPTION '入力項目が不正です' USING ERRCODE='22023';
+  END IF;
+  v_kind:=nullif(btrim(p_payload->>'kind'),'');
+  v_name:=nullif(btrim(p_payload->>'name'),'');
+  v_customer:=nullif(btrim(p_payload->>'customer'),'');
+  v_requester:=nullif(btrim(p_payload->>'requester'),'');
+  v_size:=nullif(btrim(p_payload->>'size'),'');
+  v_note:=nullif(btrim(p_payload->>'note'),'');
+  v_link:=nullif(btrim(p_payload->>'linked_order'),'');
+  v_front:=(p_payload->>'front')::integer; v_back:=(p_payload->>'back')::integer;
+  v_count:=(p_payload->>'count')::integer; v_minutes:=(p_payload->>'minutes')::integer;
+  v_paid:=COALESCE((p_payload->>'paid')::boolean,false);
+  IF v_kind IS NULL OR v_kind NOT IN ('色校','束見本','試し刷り','サンプル制作','社内作業','その他')
+     OR v_name IS NULL OR length(v_name)>200 OR length(v_customer)>120 OR length(v_requester)>100
+     OR length(v_size)>100 OR length(v_note)>1000
+     OR v_front NOT BETWEEN 0 AND 20 OR v_back NOT BETWEEN 0 AND 20
+     OR v_count NOT BETWEEN 1 AND 100000000 OR v_minutes NOT BETWEEN 1 AND 10080 THEN
+    RAISE EXCEPTION '作業区分・品名・数値・文字数を確認してください' USING ERRCODE='22023';
+  END IF;
+  IF v_link IS NOT NULL THEN
+    IF v_link !~ '^[0-9]{1,20}$' OR NOT EXISTS (SELECT 1 FROM public.projects_legacy WHERE order_code=v_link) THEN
+      RAISE EXCEPTION '関連受注番号が見つかりません' USING ERRCODE='22023';
+    END IF;
+    -- A manual job linked to the formal order is never counted twice.
+    v_paid:=false;
+  END IF;
+
+  IF p_action='create' THEN
+    v_machine:=nullif(p_payload->>'machine_id','')::uuid;
+    IF nullif(p_payload->>'date','') IS NOT NULL AND (p_payload->>'date') !~ '^\d{4}-\d{2}-\d{2}$' THEN
+      RAISE EXCEPTION '予定日が不正です' USING ERRCODE='22023';
+    END IF;
+    v_date:=nullif(p_payload->>'date','')::date; v_shift:=nullif(p_payload->>'shift','');
+    IF (v_machine IS NULL) <> (v_date IS NULL) OR (v_machine IS NULL AND v_shift IS NOT NULL)
+       OR (v_machine IS NOT NULL AND (v_shift IS NULL OR v_shift NOT IN ('day','night'))) THEN
+      RAISE EXCEPTION '機械・予定日・勤務区分を一緒に指定してください' USING ERRCODE='22023';
+    END IF;
+    IF v_machine IS NOT NULL AND NOT EXISTS (SELECT 1 FROM public.machines m WHERE m.id=v_machine AND m.is_active
+       AND ((v_shift='day' AND m.day_shift_enabled) OR (v_shift='night' AND m.night_shift_enabled))) THEN
+      RAISE EXCEPTION '指定した印刷機・勤務区分を利用できません' USING ERRCODE='22023';
+    END IF;
+    v_status:=CASE WHEN v_machine IS NULL THEN 'unassigned' ELSE 'assigned' END;
+    INSERT INTO public.print_items(id,part_name,product_name,customer_name,plate_size,color_front,color_back,print_count,press_count,note,
+      manual_kind,manual_requester,manual_estimated_minutes,manual_mq_enabled,manual_linked_order_number,manual_created_by,manual_updated_by)
+    VALUES(p_item_id,v_kind,v_name,v_customer,v_size,v_front,v_back,v_count,1,v_note,
+      v_kind,v_requester,v_minutes,v_paid,v_link,v_actor,v_actor) RETURNING * INTO v_item;
+    -- Existing triggers create exactly one unit and block; do not duplicate them.
+    INSERT INTO public.print_item_details(print_item_id,dtp_completed,paper_stacked,plate_completed,pp_processed,printing_completed)
+      VALUES(p_item_id,false,false,false,false,false);
+    SELECT * INTO STRICT v_unit FROM public.print_units WHERE print_item_id=p_item_id AND unit_no=1 FOR UPDATE;
+    SELECT * INTO STRICT v_block FROM public.schedule_blocks WHERE print_unit_id=v_unit.id AND block_no=1 FOR UPDATE;
+    UPDATE public.print_units SET assigned_machine_id=v_machine,status=v_status WHERE id=v_unit.id;
+    UPDATE public.schedule_blocks SET machine_id=v_machine,scheduled_date=v_date,shift_category=v_shift,
+      status=v_status,planned_print_count=v_count,note=v_note,updated_at=now() WHERE id=v_block.id;
+  ELSE
+    UPDATE public.print_items SET part_name=v_kind,product_name=v_name,customer_name=v_customer,plate_size=v_size,
+      color_front=v_front,color_back=v_back,print_count=v_count,note=v_note,manual_kind=v_kind,manual_requester=v_requester,
+      manual_estimated_minutes=v_minutes,manual_mq_enabled=v_paid,manual_linked_order_number=v_link,manual_updated_by=v_actor
+      WHERE id=p_item_id RETURNING * INTO v_item;
+    UPDATE public.print_units SET unit_name=v_kind||'-1' WHERE id=v_unit.id;
+    UPDATE public.schedule_blocks SET planned_print_count=v_count,note=v_note,updated_at=now() WHERE id=v_block.id;
+    IF NOT v_paid THEN
+      UPDATE public.print_schedule_mq SET manual_amount=NULL,manual_updated_by=v_actor,manual_updated_at=now(),updated_at=now()
+        WHERE mq_key='item:'||p_item_id::text AND manual_amount IS NOT NULL;
+    END IF;
+  END IF;
+  RETURN jsonb_build_object('item_id',p_item_id,'updated_at',v_item.updated_at,'block_id',v_block.id,'replayed',false);
+END;
+$fn$;
+
+REVOKE ALL ON FUNCTION schedule_security.manage_manual_print_job(text,uuid,timestamptz,jsonb) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION schedule_security.manage_manual_print_job(text,uuid,timestamptz,jsonb) TO authenticated;
+CREATE FUNCTION public.manage_manual_print_job(p_action text,p_item_id uuid,p_expected_updated_at timestamptz,p_payload jsonb)
+RETURNS jsonb LANGUAGE sql SECURITY INVOKER SET search_path=''
+AS $rpc$ SELECT schedule_security.manage_manual_print_job(p_action,p_item_id,p_expected_updated_at,p_payload); $rpc$;
+REVOKE ALL ON FUNCTION public.manage_manual_print_job(text,uuid,timestamptz,jsonb) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.manage_manual_print_job(text,uuid,timestamptz,jsonb) TO authenticated;
+
+COMMIT;
+ OR NOT EXISTS (SELECT 1 FROM public.projects_legacy WHERE order_code=v_link) THEN
+      RAISE EXCEPTION '関連受注番号が見つかりません' USING ERRCODE='22023';
+    END IF;
+    UPDATE public.print_items SET manual_linked_order_number=v_link,manual_mq_enabled=false,manual_updated_by=v_actor
+      WHERE id=p_item_id RETURNING * INTO v_item;
+    UPDATE public.print_schedule_mq SET manual_amount=NULL,manual_updated_by=v_actor,manual_updated_at=now(),updated_at=now()
+      WHERE mq_key='item:'||p_item_id::text AND manual_amount IS NOT NULL;
+    RETURN jsonb_build_object('item_id',p_item_id,'updated_at',v_item.updated_at,'linked_order',v_link);
   END IF;
 
   IF p_action='cancel' THEN
@@ -390,5 +504,49 @@ RETURNS jsonb LANGUAGE sql SECURITY INVOKER SET search_path=''
 AS $rpc$ SELECT schedule_security.manage_manual_print_job(p_action,p_item_id,p_expected_updated_at,p_payload); $rpc$;
 REVOKE ALL ON FUNCTION public.manage_manual_print_job(text,uuid,timestamptz,jsonb) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.manage_manual_print_job(text,uuid,timestamptz,jsonb) TO authenticated;
+
+-- Protect the manual cancellation record and single-block invariant even via the existing generic block APIs.
+CREATE FUNCTION schedule_security.guard_manual_print_block()
+RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path=''
+AS $guard$
+DECLARE
+  v_old_item public.print_items%ROWTYPE;
+  v_new_item public.print_items%ROWTYPE;
+BEGIN
+  IF TG_OP<>'INSERT' THEN
+    SELECT pi.* INTO v_old_item FROM public.print_items pi JOIN public.print_units pu ON pu.print_item_id=pi.id WHERE pu.id=OLD.print_unit_id;
+    IF v_old_item.manual_kind IS NOT NULL THEN
+      IF TG_OP='DELETE' THEN RAISE EXCEPTION '手動案件は専用の取消処理を使用してください' USING ERRCODE='22023'; END IF;
+      IF NEW.print_unit_id IS DISTINCT FROM OLD.print_unit_id OR NEW.block_no IS DISTINCT FROM OLD.block_no
+         OR OLD.status='canceled' THEN
+        RAISE EXCEPTION '手動案件の識別子・取消済み予定は変更できません' USING ERRCODE='22023';
+      END IF;
+    END IF;
+  END IF;
+  IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+  SELECT pi.* INTO v_new_item FROM public.print_items pi JOIN public.print_units pu ON pu.print_item_id=pi.id WHERE pu.id=NEW.print_unit_id;
+  IF v_new_item.manual_kind IS NULL THEN RETURN NEW; END IF;
+  IF NEW.block_no<>1 OR (TG_OP='UPDATE' AND OLD.print_unit_id IS DISTINCT FROM NEW.print_unit_id) THEN
+    RAISE EXCEPTION '手動案件は1件1印刷予定です' USING ERRCODE='22023';
+  END IF;
+  IF NEW.status='canceled' THEN
+    IF v_new_item.manual_cancelled_at IS NULL THEN RAISE EXCEPTION '手動案件は専用の取消処理を使用してください' USING ERRCODE='22023'; END IF;
+    RETURN NEW;
+  END IF;
+  IF v_new_item.manual_cancelled_at IS NOT NULL THEN RAISE EXCEPTION '取消済み手動案件です' USING ERRCODE='22023'; END IF;
+  IF NEW.machine_id IS NOT NULL AND (NEW.scheduled_date IS NULL OR NEW.shift_category IS NULL OR NOT EXISTS (
+      SELECT 1 FROM public.machines m WHERE m.id=NEW.machine_id AND m.is_active
+      AND ((NEW.shift_category='day' AND m.day_shift_enabled) OR (NEW.shift_category='night' AND m.night_shift_enabled)))) THEN
+    RAISE EXCEPTION '手動案件の割当先が不正です' USING ERRCODE='22023';
+  END IF;
+  IF NEW.machine_id IS NULL AND (NEW.scheduled_date IS NOT NULL OR NEW.shift_category IS NOT NULL) THEN
+    RAISE EXCEPTION '機械・予定日・勤務区分を一緒に指定してください' USING ERRCODE='22023';
+  END IF;
+  RETURN NEW;
+END;
+$guard$;
+REVOKE ALL ON FUNCTION schedule_security.guard_manual_print_block() FROM PUBLIC, anon, authenticated;
+CREATE TRIGGER trg_guard_manual_print_block BEFORE INSERT OR UPDATE OR DELETE ON public.schedule_blocks
+FOR EACH ROW EXECUTE FUNCTION schedule_security.guard_manual_print_block();
 
 COMMIT;
