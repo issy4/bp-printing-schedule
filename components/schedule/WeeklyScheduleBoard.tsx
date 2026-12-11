@@ -90,6 +90,7 @@ export type ScheduleBlockRow = {
   print_item_note: string | null
   // Populated only after the manual job database migration.
   manual_kind?: string | null
+  manual_side?: "front" | "back" | null
   manual_requester?: string | null
   manual_estimated_minutes?: number | null
   manual_mq_enabled?: boolean
@@ -394,6 +395,8 @@ type CrossScheduleSearchScope = "all" | "unassigned" | "assigned"
 type CrossScheduleSearchResult = {
   block_id: string
   manual_kind?: string | null
+  manual_linked_order_number?: string | null
+  manual_side?: "front" | "back" | null
   order_number: string | null
   product_name: string | null
   customer_name: string | null
@@ -823,7 +826,7 @@ function clearAssignedSelection() {
       // 未割当は左側リストの絞り込みと位置表示へ
       setUnassignedCollapsed(false)
       setShowUnassignedOnly(true)
-      setQuery(item.order_number ?? item.product_name ?? item.part_name ?? "")
+      setQuery(item.manual_linked_order_number ?? item.order_number ?? item.product_name ?? item.part_name ?? "")
       return
     }
 
@@ -1829,7 +1832,7 @@ async function handleCancelSelectedUnassignedBlocks() {
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="font-bold text-slate-900">
-                              {item.manual_kind ? "手動" : item.order_number ?? "番号なし"}　{item.product_name ?? "-"}
+                              {item.manual_kind ? (item.manual_linked_order_number ? "手動 "+item.manual_linked_order_number : "手動") : item.order_number ?? "番号なし"}　{item.product_name ?? "-"}
                             </span>
                             <span className={`rounded px-2 py-0.5 font-semibold ${
                               isUnassigned ? "bg-orange-100 text-orange-800" : "bg-blue-100 text-blue-800"
@@ -2081,7 +2084,7 @@ style={{
 
     {selectedBlock.manual_kind && (
       <div className="mt-3 grid gap-2 rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm">
-        <div className="font-semibold text-blue-900">手動案件 ／ {selectedBlock.manual_kind}</div>
+        <div className="font-semibold text-blue-900">手動案件 ／ {selectedBlock.manual_kind}{selectedBlock.manual_side==="front"?"（表面）":selectedBlock.manual_side==="back"?"（裏面）":""}</div>
         <div className="break-all text-xs">管理ID：{selectedBlock.print_item_id}</div>
         <div>依頼者：{selectedBlock.manual_requester || "未入力"} ／ 予定時間：{selectedBlock.manual_estimated_minutes ? selectedBlock.manual_estimated_minutes + "分" : "未入力"}</div>
         <div>MQ：{selectedBlock.manual_mq_enabled ? "有償・手入力" : "集計対象外"}{selectedBlock.manual_linked_order_number ? " ／ 関連受注 " + selectedBlock.manual_linked_order_number : ""}</div>
@@ -2598,7 +2601,7 @@ export function ScheduleCellItem({
           onMoveDown={onMoveDown}
         />
 
-        <Cell className="font-medium">{block.manual_kind ? <span className="font-bold text-blue-700">手動</span> : block.order_number ?? "-"}</Cell>
+        <Cell className="font-medium">{block.manual_kind ? <span title={block.manual_linked_order_number ?? "手動案件"} className="font-bold text-blue-700">{block.manual_linked_order_number || "手動"}</span> : block.order_number ?? "-"}</Cell>
 
         <Cell title={block.product_name ?? ""} className="truncate">
           {block.product_name ?? "-"}
@@ -2976,7 +2979,7 @@ function DragOverlayCard({ block, count = 1 }: { block: ScheduleBlockRow; count?
       ) : null}
       {block.machine_id || block.scheduled_date ? (
         <div className="p-2 text-[11px]">
-          <div className="font-bold">{block.manual_kind ? "手動" : block.order_number ?? "-"}</div>
+          <div className="font-bold">{block.manual_kind ? (block.manual_linked_order_number ? "手動 "+block.manual_linked_order_number : "手動") : block.order_number ?? "-"}</div>
           <div className="mt-1 truncate">{block.product_name ?? "-"}</div>
           <div className="mt-1 text-slate-600">{block.unit_name} / {compactNumber(block.print_count)}通紙</div>
         </div>
@@ -3031,7 +3034,7 @@ function UnassignedBlockCard({
 
       <div className="grid grid-cols-[58px_1fr_58px_1fr] border-b border-slate-300">
         <div className="border-r border-slate-300 px-2 py-1 text-slate-700">受注</div>
-        <div className="border-r border-slate-300 px-2 py-1">{item.manual_kind ? <span className="font-bold text-blue-700">手動</span> : item.order_number ?? "-"}</div>
+        <div className="border-r border-slate-300 px-2 py-1">{item.manual_kind ? <span className="font-bold text-blue-700 break-all">{item.manual_linked_order_number || "手動"}</span> : item.order_number ?? "-"}</div>
         <div className="border-r border-slate-300 px-2 py-1 text-slate-700">部品</div>
         <div className="px-2 py-1">{item.unit_name ?? "-"}</div>
       </div>
@@ -3273,7 +3276,7 @@ function formatPrintUnitSummary(block: ScheduleBlockRow) {
 }
 
 function getSafeOrderNumber(block: ScheduleBlockRow) {
-  if (block.manual_kind) return "手動案件（番号なし）"
+  if (block.manual_kind) return block.manual_linked_order_number ? block.manual_linked_order_number + "（手動案件）" : "手動案件（番号なし）"
   const value = block.order_number?.trim()
 
   // まれにAPI側の取得結果で order_number にヘッダー文字列が混入した場合、
