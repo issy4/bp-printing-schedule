@@ -9,7 +9,7 @@ import { randomUUID, randomBytes } from "node:crypto"
 import { createClient } from "@supabase/supabase-js"
 
 const root=fileURLToPath(new URL("../../",import.meta.url))
-const project="manual-print-local-20261211"
+const project="manual-print-side-local-20261211"
 const dbName="supabase_db_"+project
 const gatewayName="supabase_kong_"+project
 const appHost="localhost"
@@ -64,7 +64,7 @@ function cookieFrom(response) {
 }
 
 try {
-  assert(process.argv[2]==="LOCAL_ONLY_MANUAL_PRINT","Explicit local-only confirmation required")
+  assert(process.argv[2]==="LOCAL_ONLY_MANUAL_PRINT_SIDE","Explicit local-only confirmation required")
   assert(existsSync(join(root,"node_modules","next","dist","bin","next")),"Install repository dependencies first")
   // Supabase CLI status JSON must be piped from the NEW, dedicated local project.
   // Do not print its contents: it contains local-only credentials.
@@ -84,6 +84,7 @@ try {
   pass("dedicated local DB and gateway")
   phase="fresh fixture schema"
   const resume=process.argv.includes("--resume-empty-fixture")
+  assert(!resume,"Use a fresh dedicated side-extension fixture; resume disabled")
   if(resume){
     assert(sql("SELECT to_regclass('public.manual_print_local_fixture_marker') IS NOT NULL;")==="t","Existing dedicated fixture marker required")
     assert(sql("SELECT count(*) FROM public.manual_print_local_fixture_marker;")==="1","Fixture marker missing")
@@ -97,6 +98,8 @@ try {
     sql(read("scripts/manual-print-local/fixture-base.sql"))
     sql(read("supabase/sql/print_schedule_mq.sql"))
     sql(read("supabase/sql/manual_print_jobs.sql"))
+    sql(read("supabase/sql/manual_print_order_side.sql"))
+    sql(read("scripts/manual-print-local/fixture-order-lookup.sql"))
   }
   sql("NOTIFY pgrst, 'reload schema';")
   assert(sql("SELECT count(*) FROM public.machines WHERE is_active;")==="9","Machine seed incomplete")
@@ -214,6 +217,46 @@ try {
   br=await row(b)
   assert(br?.manual_linked_order_number==="99999999999901"&&br?.mq_is_first!==true&&br?.printing_completed===true,"Order link did not suppress MQ or altered work")
   pass("work time / completed order linking / MQ double-count exclusion")
+  phase="additional order lookup and print-side API"
+  const order="99999999999901"
+  const unauthLookup=await call("/api/schedule/manual-jobs?order="+order,{auth:false})
+  assert(unauthLookup.status===401,"Anonymous lookup not rejected")
+  const lookup=await call("/api/schedule/manual-jobs?order="+order)
+  assert(lookup.status===200&&lookup.data?.candidates?.length===1&&lookup.data.candidates[0].name==="TEST ONLY formal order"&&lookup.data.candidates[0].customer==="TEST ONLY customer","Exact lookup failed (HTTP "+lookup.status+")")
+  const multiple=await call("/api/schedule/manual-jobs?order=99999999999902")
+  assert(multiple.status===200&&multiple.data?.candidates?.length===2,"Multiple project candidates missing (HTTP "+multiple.status+")")
+  const missing=await call("/api/schedule/manual-jobs?order=99999999999999")
+  assert(missing.status===404,"Unknown lookup was not rejected")
+  const malformed=await call("/api/schedule/manual-jobs?order=ABC")
+  assert(malformed.status===400,"Malformed lookup was not rejected")
+  pass("authenticated exact lookup / multiple candidates / unknown and invalid order")
+  const frontId=randomUUID(),backId=randomUUID(),overId=randomUUID(),invalidId=randomUUID()
+  const baseSide={name:"TEST ONLY extra process",linked_order:order,paid:true,count:10}
+  const frontJob=success(await rpc("create",frontId,{...baseSide,kind:"片面印刷",side:"front"}),"front print")
+  await sleep(30)
+  success(await rpc("create",backId,{...baseSide,kind:"片面印刷",side:"back"}),"back print")
+  await sleep(30)
+  success(await rpc("create",overId,{...baseSide,kind:"刷り込み"}),"overprint")
+  const all=await weekly()
+  assert(all.unassignedBlocks.slice(0,3).map(x=>x.print_item_id).join(",")===[overId,backId,frontId].join(","),"Newest-first order failed")
+  for(const [id,side] of [[frontId,"front"],[backId,"back"],[overId,null]]){
+    const x=await row(id)
+    assert(x?.manual_linked_order_number===order && x?.manual_side===side && x?.order_number===null && x?.manual_mq_enabled===false,"Linked manual row or side invalid")
+  }
+  const invalidSide=await rpc("create",invalidId,{...baseSide,kind:"片面印刷"})
+  assert(invalidSide.status===400,"Missing print side accepted")
+  const invalidOrder=await rpc("create",invalidId,{...baseSide,kind:"刷り込み",linked_order:"99999999999999"})
+  assert(invalidOrder.status===400,"Unknown linked order accepted")
+  const machine=w.machineRows.find(m=>m.machine_name==="10号機"&&m.shift_category==="day")
+  assert(machine,"10 machine missing")
+  success(await call("/api/schedule/block/"+frontJob.block_id,{method:"PATCH",body:{machine_id:machine.machine_id,scheduled_date:today,shift_category:"day",status:"assigned"}}),"linked job assignment")
+  const linkedRow=await row(frontId)
+  assert(linkedRow?.machine_id===machine.machine_id&&linkedRow?.mq_is_first!==true,"Linked assigned job counted in MQ")
+  const denyLinked=await call("/api/schedule/mq",{method:"PATCH",body:{key:"item:"+frontId,amount:500}})
+  assert(denyLinked.status===500&&denyLinked.data?.success===false,"Linked MQ write rejection not verified")
+  const orderSearch=await call("/api/schedule/search?q="+order+"&scope=all")
+  assert(orderSearch.status===200&&orderSearch.data?.results?.some(x=>x.block_id===frontJob.block_id&&x.manual_linked_order_number===order),"Linked order search missing")
+  pass("front / back / overprint / newest first / 10 machine / linked MQ / order search")
   phase="session revocation"
   const logout=await call("/api/schedule/auth/session",{method:"DELETE"})
   assert(logout.status===200&&logout.data?.authenticated===false,"App logout failed")
@@ -225,7 +268,7 @@ try {
   const oldSession=await call("/api/schedule/auth/session",{method:"POST",auth:false,body:{accessToken:token}})
   assert(oldSession.status===401||oldSession.status===403,"Revoked real session accepted")
   pass("cookie deletion and revoked Auth session rejected")
-  process.stdout.write(JSON.stringify({mode:"LOCAL_REAL_AUTH_HTTP_VERIFIED",checks:checks.length,cloud_writes:0,production_changes:0})+"\n")
+  process.stdout.write(JSON.stringify({mode:"LOCAL_ORDER_SIDE_HTTP_VERIFIED",checks:checks.length,cloud_writes:0,production_changes:0})+"\n")
   if(process.argv.includes("--http-only")){
     app?.kill()
     process.exit(0)
@@ -240,7 +283,7 @@ try {
     if(req.headers.host!=="127.0.0.1:3312"){res.writeHead(403);res.end();return}
     res.setHeader("Cache-Control","no-store")
     res.setHeader("Referrer-Policy","no-referrer")
-    if(req.method==="GET"&&req.url==="/"&&browserToken){res.setHeader("Content-Type","text/html; charset=utf-8");res.end(html);return}
+    if(req.method==="GET"&&new URL(req.url,parentOrigin).pathname==="/"&&browserToken){res.setHeader("Content-Type","text/html; charset=utf-8");res.end(html);return}
     if(req.method==="POST"&&req.url==="/logout"&&req.headers.origin===parentOrigin){const r=await client.auth.signOut({scope:"local"});if(!r.error)browserToken="";res.writeHead(r.error?500:200);res.end();return}
     res.writeHead(404);res.end()
   })
