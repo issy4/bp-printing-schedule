@@ -3,6 +3,8 @@
 import * as React from "react"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
+import ManualPrintJobDialog, { type ManualJobEditor } from "./ManualPrintJobDialog"
+import { sortUnassignedManualFirst } from "@/lib/schedule/sort-unassigned"
 import {
   Select,
   SelectContent,
@@ -71,7 +73,7 @@ export type ScheduleBlockRow = {
   assigned_machine_id: string | null
   unit_status: "unassigned" | "assigned" | "confirmed" | "completed"
   print_item_id_ref: string
-  order_entry_id: string
+  order_entry_id: string | null
   source_file_id: string | null
   part_name: string
   default_machine_id: string | null
@@ -86,6 +88,16 @@ export type ScheduleBlockRow = {
   page_count: number | null
   fold_count: number | null
   print_item_note: string | null
+  // Populated only after the manual job database migration.
+  manual_kind?: string | null
+  manual_requester?: string | null
+  manual_estimated_minutes?: number | null
+  manual_mq_enabled?: boolean
+  manual_linked_order_number?: string | null
+  manual_cancelled_at?: string | null
+  print_item_created_at?: string
+  print_item_updated_at?: string
+  legacy_delivery_date?: string | null
   dtp_completed: boolean | null
   paper_stacked: boolean | null
   plate_completed: boolean | null
@@ -134,6 +146,7 @@ export type WeeklyCalendarData = {
   machineRows: MachineRow[]
   cells: Record<string, WeeklyCalendarCell>
   unassignedBlocks: ScheduleBlockRow[]
+  manualJobsAvailable?: boolean
 }
 
 type WeeklyScheduleBoardProps = {
@@ -380,6 +393,7 @@ type CrossScheduleSearchScope = "all" | "unassigned" | "assigned"
 
 type CrossScheduleSearchResult = {
   block_id: string
+  manual_kind?: string | null
   order_number: string | null
   product_name: string | null
   customer_name: string | null
@@ -417,6 +431,7 @@ export default function WeeklyScheduleBoard({
   const [showUnassignedOnly, setShowUnassignedOnly] = React.useState(true)
   const [machineFilter, setMachineFilter] = React.useState<string>("all")
   const [selectedBlock, setSelectedBlock] = React.useState<ScheduleBlockRow | null>(null)
+  const [manualEditor, setManualEditor] = React.useState<ManualJobEditor | null>(null)
   const [selectedUnassignedBlockIds, setSelectedUnassignedBlockIds] = React.useState<Set<string>>(
     () => new Set(),
   )
@@ -646,7 +661,7 @@ const dayColumnWidthPx = isMachineFocused
   const filteredUnassigned = React.useMemo(() => {
     const q = query.trim().toLowerCase()
 
-    return data.unassignedBlocks.filter((item) => {
+    return sortUnassignedManualFirst(data.unassignedBlocks.filter((item) => {
       const haystack = [
         item.unit_name,
         item.part_name,
@@ -654,6 +669,9 @@ const dayColumnWidthPx = isMachineFocused
         item.product_name,
         item.customer_name,
         item.plate_size,
+        item.manual_kind ? "手動" : null,
+        item.manual_requester,
+        item.manual_linked_order_number,
       ]
         .filter(Boolean)
         .join(" ")
@@ -662,7 +680,7 @@ const dayColumnWidthPx = isMachineFocused
       if (!showUnassignedOnly) return !q || haystack.includes(q)
 
       return (!item.machine_id || !item.scheduled_date) && (!q || haystack.includes(q))
-    })
+    }))
   }, [data.unassignedBlocks, query, showUnassignedOnly])
 
   const selectedUnassignedBlocks = React.useMemo(() => {
@@ -1431,6 +1449,10 @@ async function handleUnassignSelectedAssignedBlocks(blocks: ScheduleBlockRow[]) 
 }
 
   async function handleCancelUnassignedBlock(block: ScheduleBlockRow) {
+  if (block.manual_kind) {
+    setManualEditor({ mode: "edit", block })
+    return
+  }
   const label = `${block.order_number ?? ""} / ${block.product_name ?? block.unit_name ?? ""}`
 
   if (!confirm(`この未割当案件をリストから削除しますか？\n\n${label}`)) {
@@ -1468,6 +1490,10 @@ async function handleUnassignSelectedAssignedBlocks(blocks: ScheduleBlockRow[]) 
 async function handleCancelSelectedUnassignedBlocks() {
   const blockIds = Array.from(selectedUnassignedBlockIds)
 
+  if (selectedUnassignedBlocks.some(block => block.manual_kind)) {
+    setError("手動案件は各案件の編集画面から個別に取り消してください")
+    return
+  }
   if (blockIds.length === 0) return
 
   if (!confirm(`選択中の${blockIds.length}件を未割当リストから削除しますか？`)) {
@@ -1587,6 +1613,8 @@ async function handleCancelSelectedUnassignedBlocks() {
                   variant="destructive"
                   size="sm"
                   onClick={() => void handleCancelSelectedUnassignedBlocks()}
+                  disabled={selectedUnassignedBlocks.some(block => block.manual_kind)}
+                  title={selectedUnassignedBlocks.some(block => block.manual_kind) ? "手動案件は編集画面から個別に取消" : undefined}
                 >
                   選択分を削除
                 </Button>
@@ -1697,6 +1725,14 @@ async function handleCancelSelectedUnassignedBlocks() {
 ) : null}
 
               <Button
+                type="button"
+                onClick={() => setManualEditor({ mode: "create" })}
+                disabled={!cellMemoAuthenticated || loading || !data.manualJobsAvailable}
+                title={!data.manualJobsAvailable ? "手動案件のDB準備が必要です" : undefined}
+              >
+                ＋ 手動案件登録
+              </Button>
+              <Button
   variant="secondary"
   onClick={() => void handleImportLegacyData()}
   disabled={loading}
@@ -1793,7 +1829,7 @@ async function handleCancelSelectedUnassignedBlocks() {
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="font-bold text-slate-900">
-                              {item.order_number ?? "番号なし"}　{item.product_name ?? "-"}
+                              {item.manual_kind ? "手動" : item.order_number ?? "番号なし"}　{item.product_name ?? "-"}
                             </span>
                             <span className={`rounded px-2 py-0.5 font-semibold ${
                               isUnassigned ? "bg-orange-100 text-orange-800" : "bg-blue-100 text-blue-800"
@@ -2043,6 +2079,21 @@ style={{
   </div>
 </div>
 
+    {selectedBlock.manual_kind && (
+      <div className="mt-3 grid gap-2 rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm">
+        <div className="font-semibold text-blue-900">手動案件 ／ {selectedBlock.manual_kind}</div>
+        <div className="break-all text-xs">管理ID：{selectedBlock.print_item_id}</div>
+        <div>依頼者：{selectedBlock.manual_requester || "未入力"} ／ 予定時間：{selectedBlock.manual_estimated_minutes ? selectedBlock.manual_estimated_minutes + "分" : "未入力"}</div>
+        <div>MQ：{selectedBlock.manual_mq_enabled ? "有償・手入力" : "集計対象外"}{selectedBlock.manual_linked_order_number ? " ／ 関連受注 " + selectedBlock.manual_linked_order_number : ""}</div>
+        <div className="flex flex-wrap gap-2">
+          <Button type="button" variant="outline" size="sm" disabled={!cellMemoAuthenticated || !data.manualJobsAvailable}
+            onClick={() => {setManualEditor({mode:"edit",block:selectedBlock});setSelectedBlock(null)}}>手動案件の編集・取消</Button>
+          <Button type="button" variant="outline" size="sm" disabled={!cellMemoAuthenticated || !data.manualJobsAvailable}
+            onClick={() => {setManualEditor({mode:"link",block:selectedBlock});setSelectedBlock(null)}}>正式受注と関連付け</Button>
+        </div>
+      </div>
+    )}
+
     {/* 作業記録 */}
     <div className="mt-4 rounded-xl border bg-white p-4">
   <div className="mb-3 text-sm font-bold">作業記録</div>
@@ -2209,6 +2260,27 @@ style={{
 ) : null}
           </DialogContent>
         </Dialog>
+        {manualEditor && (
+          <ManualPrintJobDialog editor={manualEditor} machines={data.machineRows} defaultDate={baseDate}
+            onClose={() => setManualEditor(null)}
+            onSaved={(result, date, unassigned) => {
+              setManualEditor(null)
+              setSelectedBlock(null)
+              setSelectedUnassignedBlockIds(new Set())
+              setSelectedAssignedBlockIds(new Set())
+              setAllSearchQuery("")
+              setAllSearchOpen(false)
+              setQuery("")
+              setHighlightedBlockId(result.block_id ?? null)
+              if (unassigned) setUnassignedCollapsed(false)
+              if (date) {
+                setMachineFilter("all")
+                setBaseDate(date.slice(0,10))
+              }
+              void loadData(date?.slice(0,10) ?? baseDate)
+            }}
+          />
+        )}
       </div>
 
       <DragOverlay>
@@ -2505,7 +2577,7 @@ export function ScheduleCellItem({
     ? "bg-[#b7b7b7]"
     : selected
       ? "bg-blue-200 ring-2 ring-inset ring-blue-600"
-      : "bg-white hover:bg-slate-50"
+      : block.manual_kind ? "bg-blue-50 hover:bg-blue-100" : "bg-white hover:bg-slate-50"
 }`}
     >
       <div
@@ -2516,7 +2588,7 @@ export function ScheduleCellItem({
     ? "bg-[#b7b7b7] text-slate-700 [&>*]:bg-[#b7b7b7]"
     : selected
       ? "bg-blue-200 text-slate-950 [&>*]:bg-blue-200"
-      : "bg-white text-slate-900"
+      : block.manual_kind ? "bg-blue-50 text-blue-950" : "bg-white text-slate-900"
 }`}
       >
         <OrderMoveCell
@@ -2526,7 +2598,7 @@ export function ScheduleCellItem({
           onMoveDown={onMoveDown}
         />
 
-        <Cell className="font-medium">{block.order_number ?? "-"}</Cell>
+        <Cell className="font-medium">{block.manual_kind ? <span className="font-bold text-blue-700">手動</span> : block.order_number ?? "-"}</Cell>
 
         <Cell title={block.product_name ?? ""} className="truncate">
           {block.product_name ?? "-"}
@@ -2588,7 +2660,7 @@ export function ScheduleCellItem({
           {compactNumber(block.print_count)}
         </Cell>
 
-        {block.mq_is_first && block.mq_key ? (
+        {block.mq_is_first && block.mq_key && (!block.manual_kind || block.manual_mq_enabled) ? (
           <MqCell
             mqKey={block.mq_key}
             amount={block.mq_amount ?? null}
@@ -2608,7 +2680,7 @@ export function ScheduleCellItem({
       : "bg-slate-50 text-slate-700"
   }
 >
-  {formatWorkMinutes(block.actual_work_minutes)}
+  {block.manual_kind && block.actual_work_minutes == null && block.manual_estimated_minutes ? "予定"+block.manual_estimated_minutes+"分" : formatWorkMinutes(block.actual_work_minutes)}
 </Cell>
 
         <CheckCell
@@ -2904,7 +2976,7 @@ function DragOverlayCard({ block, count = 1 }: { block: ScheduleBlockRow; count?
       ) : null}
       {block.machine_id || block.scheduled_date ? (
         <div className="p-2 text-[11px]">
-          <div className="font-bold">{block.order_number ?? "-"}</div>
+          <div className="font-bold">{block.manual_kind ? "手動" : block.order_number ?? "-"}</div>
           <div className="mt-1 truncate">{block.product_name ?? "-"}</div>
           <div className="mt-1 text-slate-600">{block.unit_name} / {compactNumber(block.print_count)}通紙</div>
         </div>
@@ -2929,7 +3001,7 @@ function UnassignedBlockCard({
       className={`border-b text-[12px] leading-tight transition-colors ${
         selected
           ? "border-blue-400 bg-blue-50 ring-2 ring-inset ring-blue-400"
-          : "border-slate-400 bg-white hover:bg-slate-50"
+          : item.manual_kind ? "border-blue-300 bg-blue-50 hover:bg-blue-100" : "border-slate-400 bg-white hover:bg-slate-50"
       }`}
     >
       <div className="grid grid-cols-[58px_1fr_42px] border-b border-slate-300">
@@ -2951,15 +3023,15 @@ function UnassignedBlockCard({
             e.stopPropagation()
             onCancel?.()
           }}
-          title="未割当リストから削除"
+          title={item.manual_kind ? "手動案件の編集・取消" : "未割当リストから削除"}
         >
-          削除
+          {item.manual_kind ? "編集" : "削除"}
         </button>
       </div>
 
       <div className="grid grid-cols-[58px_1fr_58px_1fr] border-b border-slate-300">
         <div className="border-r border-slate-300 px-2 py-1 text-slate-700">受注</div>
-        <div className="border-r border-slate-300 px-2 py-1">{item.order_number ?? "-"}</div>
+        <div className="border-r border-slate-300 px-2 py-1">{item.manual_kind ? <span className="font-bold text-blue-700">手動</span> : item.order_number ?? "-"}</div>
         <div className="border-r border-slate-300 px-2 py-1 text-slate-700">部品</div>
         <div className="px-2 py-1">{item.unit_name ?? "-"}</div>
       </div>
@@ -3201,6 +3273,7 @@ function formatPrintUnitSummary(block: ScheduleBlockRow) {
 }
 
 function getSafeOrderNumber(block: ScheduleBlockRow) {
+  if (block.manual_kind) return "手動案件（番号なし）"
   const value = block.order_number?.trim()
 
   // まれにAPI側の取得結果で order_number にヘッダー文字列が混入した場合、
