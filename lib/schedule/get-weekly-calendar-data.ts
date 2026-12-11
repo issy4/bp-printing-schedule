@@ -9,6 +9,7 @@ import type {
   WeeklyCalendarData,
 } from "@/types/schedule"
 import { buildWeekDays, getWeekRange } from "./date"
+import { sortUnassignedManualFirst } from "./sort-unassigned"
 
 function makeCellKey(machineId: string, shiftCategory: string, date: string) {
   return `${machineId}__${shiftCategory}__${date}`
@@ -148,7 +149,7 @@ export async function getWeeklyCalendarData(baseDate?: string, verifiedClient?: 
       ...mqByUnit.get(row.print_unit_id),
     }))
   }
-  const typedUnassignedRows = mergeByBlock(manualUnassigned.rows, (unassignedRows ?? []) as ScheduleBlockRow[])
+  const typedUnassignedRows = sortUnassignedManualFirst(mergeByBlock(manualUnassigned.rows, (unassignedRows ?? []) as ScheduleBlockRow[]))
 
   const machineRows: MachineRow[] = (machines ?? []).flatMap((m) => {
   const rows: MachineRow[] = []
