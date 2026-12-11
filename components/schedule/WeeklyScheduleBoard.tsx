@@ -4,6 +4,7 @@ import * as React from "react"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
 import ManualPrintJobDialog, { type ManualJobEditor } from "./ManualPrintJobDialog"
+import { sortUnassignedManualFirst } from "@/lib/schedule/sort-unassigned"
 import {
   Select,
   SelectContent,
@@ -94,6 +95,7 @@ export type ScheduleBlockRow = {
   manual_mq_enabled?: boolean
   manual_linked_order_number?: string | null
   manual_cancelled_at?: string | null
+  print_item_created_at?: string
   print_item_updated_at?: string
   legacy_delivery_date?: string | null
   dtp_completed: boolean | null
@@ -659,7 +661,7 @@ const dayColumnWidthPx = isMachineFocused
   const filteredUnassigned = React.useMemo(() => {
     const q = query.trim().toLowerCase()
 
-    return data.unassignedBlocks.filter((item) => {
+    return sortUnassignedManualFirst(data.unassignedBlocks.filter((item) => {
       const haystack = [
         item.unit_name,
         item.part_name,
@@ -678,7 +680,7 @@ const dayColumnWidthPx = isMachineFocused
       if (!showUnassignedOnly) return !q || haystack.includes(q)
 
       return (!item.machine_id || !item.scheduled_date) && (!q || haystack.includes(q))
-    })
+    }))
   }, [data.unassignedBlocks, query, showUnassignedOnly])
 
   const selectedUnassignedBlocks = React.useMemo(() => {
