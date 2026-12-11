@@ -83,9 +83,19 @@ try {
   const localApi="http://127.0.0.1:"+api.port
   pass("dedicated local DB and gateway")
   phase="fresh fixture schema"
+  const browserOnly=process.argv.includes("--browser-only")
+  assert(!(browserOnly && process.argv.includes("--http-only")),"Conflicting run modes")
   const resume=process.argv.includes("--resume-empty-fixture")
   assert(!resume,"Use a fresh dedicated side-extension fixture; resume disabled")
-  if(resume){
+  if(browserOnly){
+    assert(sql("SELECT to_regclass('public.manual_print_local_fixture_marker') IS NOT NULL;")==="t","Existing dedicated local fixture required")
+    assert(sql("SELECT count(*) FROM public.manual_print_local_fixture_marker;")==="1","Fixture marker missing")
+    assert(sql("SELECT to_regprocedure('public.manage_manual_print_job(text,uuid,timestamp with time zone,jsonb)') IS NOT NULL;")==="t","Manual job RPC missing")
+    assert(sql("SELECT count(*) FROM public.projects_legacy WHERE order_code IN ('99999999999901','99999999999902');")==="3","Synthetic order fixtures missing")
+    assert(sql("SELECT count(*) FROM public.users WHERE name IS DISTINCT FROM 'LOCAL TEST ONLY' OR email IS NULL OR email NOT LIKE 'manual-print-%@example.invalid';")==="0","Non-fixture employee found")
+    assert(sql("SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='print_items' AND column_name='manual_side');")==="t","Print side migration missing")
+    pass("existing dedicated side fixture preserved; no schema changes or job writes")
+  }else if(resume){
     assert(sql("SELECT to_regclass('public.manual_print_local_fixture_marker') IS NOT NULL;")==="t","Existing dedicated fixture marker required")
     assert(sql("SELECT count(*) FROM public.manual_print_local_fixture_marker;")==="1","Fixture marker missing")
     assert(sql("SELECT (SELECT count(*) FROM public.print_items)+(SELECT count(*) FROM public.print_units)+(SELECT count(*) FROM public.schedule_blocks)+(SELECT count(*) FROM public.print_item_details)+(SELECT count(*) FROM public.print_schedule_mq);")==="0","Fixture contains job data; refusing to resume or erase it")
@@ -139,6 +149,7 @@ try {
     await sleep(1000)
   }
   assert(ready,"Local Next server did not start")
+  if(!browserOnly){
   const headers={"Content-Type":"application/json",Origin:appOrigin}
   let cookie=""
   async function call(path,{method="GET",body,auth=true,origin=appOrigin}={}) {
@@ -273,9 +284,12 @@ try {
     app?.kill()
     process.exit(0)
   }
+  }else{
+    process.stdout.write(JSON.stringify({mode:"LOCAL_ORDER_SIDE_BROWSER_RESUME",cloud_writes:0,production_changes:0,job_writes:0})+"\n")
+  }
   // Start a separate local-only ERP opener for the remaining manual browser check.
   phase="local browser opener"
-  const browserLogin=await client.auth.signInWithPassword({email,password})
+  const browserLogin=browserOnly ? login : await client.auth.signInWithPassword({email,password})
   assert(!browserLogin.error&&browserLogin.data?.session?.access_token,"Browser test sign-in failed")
   let browserToken=browserLogin.data.session.access_token
   const html="<!doctype html><meta charset=utf-8><title>LOCAL TEST ONLY</title><h1>手動印刷案件・ローカル試験専用</h1><p>本番ERPとは接続しません。架空の社員・案件だけを使用します。</p><button id=open>印刷スケジュールを開く</button> <button id=logout>テストログアウト</button><p id=status></p><script>let child; let token="+JSON.stringify(browserToken)+"; const target="+JSON.stringify(appOrigin)+"; document.querySelector('#open').onclick=()=>{child=window.open(target+'/schedule','manual_print_local');}; window.addEventListener('message',e=>{if(e.origin!==target||e.source!==child||typeof e.data?.nonce!=='string')return; if(!token){child.postMessage({type:'printing-schedule:auth-error',nonce:e.data.nonce,message:'no-session'},target);return;} if(e.data.type==='printing-schedule:auth-request')child.postMessage({type:'printing-schedule:auth-response',nonce:e.data.nonce,accessToken:token},target);if(e.data.type==='printing-schedule:auth-check')child.postMessage({type:'printing-schedule:auth-status',nonce:e.data.nonce},target);}); document.querySelector('#logout').onclick=async()=>{const r=await fetch('/logout',{method:'POST'});if(r.ok){token='';if(child)child.postMessage({type:'printing-schedule:auth-revoked'},target);document.querySelector('#status').textContent='ログアウト済み';}};</script>"
