@@ -12,7 +12,8 @@ const root=fileURLToPath(new URL("../../",import.meta.url))
 const project="manual-print-local-20261211"
 const dbName="supabase_db_"+project
 const gatewayName="supabase_kong_"+project
-const appOrigin="http://127.0.0.1:3311"
+const appHost="localhost"
+const appOrigin="http://"+appHost+":3311"
 const parentOrigin="http://127.0.0.1:3312"
 const checks=[]
 let app, server, phase="local configuration"
@@ -35,11 +36,11 @@ function verifyDockerContext() {
   const host=contexts[0]?.Endpoints?.docker?.Host??""
   assert(host.startsWith("npipe://") || host.startsWith("unix://"),"Remote Docker context rejected")
 }
-async function requireFreePort(port) {
+async function requireFreePort(port,host="127.0.0.1") {
   const probe=createTcpServer()
   await new Promise((resolve,reject)=>{
     probe.once("error",()=>reject(new Error("Local port "+port+" is already in use")))
-    probe.listen({host:"127.0.0.1",port,exclusive:true},()=>probe.close(resolve))
+    probe.listen({host,port,exclusive:true},()=>probe.close(resolve))
   })
 }
 function verifyContainer(name,port) {
@@ -75,17 +76,28 @@ try {
   assert(typeof publicKey==="string" && typeof adminKey==="string" && publicKey!==adminKey,"Missing local keys")
   assert(api.port && db.port && api.pathname==="/" && !api.username && !api.password,"Invalid local endpoint")
   verifyDockerContext()
-  await requireFreePort(3311)
+  await requireFreePort(3311,appHost)
   await requireFreePort(3312)
   verifyContainer(dbName,Number(db.port))
   verifyContainer(gatewayName,Number(api.port))
   const localApi="http://127.0.0.1:"+api.port
   pass("dedicated local DB and gateway")
   phase="fresh fixture schema"
-  assert(sql("SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace AND relname IN ('manual_print_local_fixture_marker','users','machines','print_items','schedule_blocks');")==="0","Local database is not fresh; refusing to overwrite")
-  sql(read("scripts/manual-print-local/fixture-base.sql"))
-  sql(read("supabase/sql/print_schedule_mq.sql"))
-  sql(read("supabase/sql/manual_print_jobs.sql"))
+  const resume=process.argv.includes("--resume-empty-fixture")
+  if(resume){
+    assert(sql("SELECT to_regclass('public.manual_print_local_fixture_marker') IS NOT NULL;")==="t","Existing dedicated fixture marker required")
+    assert(sql("SELECT count(*) FROM public.manual_print_local_fixture_marker;")==="1","Fixture marker missing")
+    assert(sql("SELECT (SELECT count(*) FROM public.print_items)+(SELECT count(*) FROM public.print_units)+(SELECT count(*) FROM public.schedule_blocks)+(SELECT count(*) FROM public.print_item_details)+(SELECT count(*) FROM public.print_schedule_mq);")==="0","Fixture contains job data; refusing to resume or erase it")
+    assert(sql("SELECT count(*) FROM public.users WHERE name IS DISTINCT FROM 'LOCAL TEST ONLY' OR email IS NULL OR email NOT LIKE 'manual-print-%@example.invalid';")==="0","Non-fixture employee found")
+    assert(sql("SELECT count(*) FROM public.projects_legacy WHERE project_code='TEST-LOCAL-MANUAL' AND order_code='99999999999901';")==="1" && sql("SELECT count(*) FROM public.projects_legacy;")==="1","Unexpected legacy project data")
+    assert(sql("SELECT to_regprocedure('public.manage_manual_print_job(text,uuid,timestamp with time zone,jsonb)') IS NOT NULL;")==="t","Manual job RPC missing")
+    pass("existing empty synthetic fixture verified; no schema overwrite")
+  }else{
+    assert(sql("SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace AND relname IN ('manual_print_local_fixture_marker','users','machines','print_items','schedule_blocks');")==="0","Local database is not fresh; refusing to overwrite")
+    sql(read("scripts/manual-print-local/fixture-base.sql"))
+    sql(read("supabase/sql/print_schedule_mq.sql"))
+    sql(read("supabase/sql/manual_print_jobs.sql"))
+  }
   sql("NOTIFY pgrst, 'reload schema';")
   assert(sql("SELECT count(*) FROM public.machines WHERE is_active;")==="9","Machine seed incomplete")
   assert(sql("SELECT count(*) FROM public.manual_print_local_fixture_marker;")==="1","Fixture marker missing")
@@ -116,7 +128,7 @@ try {
   // Never allow a remote service credential to be inherited by this test process.
   for(const k of Object.keys(env)) if(/SUPABASE.*(?:SERVICE_ROLE|SECRET|DB_PASSWORD|ACCESS_TOKEN)/i.test(k)) delete env[k]
   delete env.NODE_OPTIONS
-  app=spawn(process.execPath,[join(root,"node_modules","next","dist","bin","next"),"dev","--hostname","127.0.0.1","--port","3311"],{cwd:root,env,stdio:["ignore","ignore","ignore"],windowsHide:true})
+  app=spawn(process.execPath,[join(root,"node_modules","next","dist","bin","next"),"dev","--hostname",appHost,"--port","3311"],{cwd:root,env,stdio:["ignore","ignore","ignore"],windowsHide:true})
   let ready=false
   for(let i=0;i<90;i++){
     assert(app.exitCode===null,"Next dev exited; check port 3311/dependencies")
@@ -133,19 +145,22 @@ try {
   }
   const rpc=(action,itemId,payload,expectedUpdatedAt)=>call("/api/schedule/manual-jobs",{method:"POST",body:{action,itemId,payload,expectedUpdatedAt}})
   const success=(r,label)=>{assert(r.status===200&&r.data?.success===true,label+" failed (HTTP "+r.status+")");return r.data.data}
-  const invalid=await call("/api/schedule/manual-jobs",{method:"POST",auth:false,body:{}})
-  assert(invalid.status===401,"Anonymous write was not rejected")
-  const csrf=await call("/api/schedule/manual-jobs",{method:"POST",auth:false,origin:"http://127.0.0.1:9999",body:{}})
-  assert(csrf.status===403,"Cross-origin write was not rejected")
+  const anonymousProbe={action:"create",itemId:randomUUID(),payload:{kind:"色校",name:"TEST ONLY unauthorized probe",paid:false}}
+  const invalid=await call("/api/schedule/manual-jobs",{method:"POST",auth:false,body:anonymousProbe})
+  const csrf=await call("/api/schedule/manual-jobs",{method:"POST",auth:false,origin:"http://127.0.0.1:9999",body:anonymousProbe})
+  process.stdout.write("HTTP anonymous="+invalid.status+" cross_origin="+csrf.status+"\n")
+  assert(sql("SELECT count(*) FROM public.print_items;")==="0","Unauthorized request created an item")
+  assert(invalid.status===401 && invalid.data?.success===false,"Anonymous rejection expected 401 (actual HTTP "+invalid.status+")")
+  assert(csrf.status===403 && csrf.data?.success===false,"Cross-origin rejection expected 403 (actual HTTP "+csrf.status+")")
   const session=await call("/api/schedule/auth/session",{method:"POST",auth:false,body:{accessToken:token}})
-  assert(session.status===200 && session.data?.authenticated===true,"Real session handoff failed")
+  assert(session.status===200 && session.data?.authenticated===true,"Real session handoff failed (HTTP "+session.status+")")
   cookie=cookieFrom(session.response)
   pass("anonymous / cross-origin rejection and actual HTTP session handoff")
   phase="manual jobs API and weekly view"
   const today=new Date().toISOString().slice(0,10)
   async function weekly(){
     const r=await call("/api/schedule/weekly?date="+today)
-    assert(r.status===200&&r.data?.manualJobsAvailable===true,"Manual weekly data unavailable")
+    assert(r.status===200&&r.data?.manualJobsAvailable===true,"Manual weekly data unavailable (HTTP "+r.status+")")
     return r.data
   }
   const getRows=w=>[...(w.unassignedBlocks??[]),...Object.values(w.cells??{}).flatMap(x=>x.blocks??[])]
@@ -165,7 +180,7 @@ try {
   const badShift=await rpc("create",bad,{...unpaid,shift:"night"})
   assert(badShift.status===400,"Unavailable night shift accepted")
   const denyMq=await call("/api/schedule/mq",{method:"PATCH",body:{key:"item:"+a,amount:100}})
-  assert(denyMq.status!==200,"Unpaid manual MQ write accepted")
+  assert(denyMq.status===500&&denyMq.data?.success===false,"Unpaid manual MQ rejection not verified (HTTP "+denyMq.status+")")
   pass("direct assignment / idempotency / invalid shift / unpaid MQ")
   const paid={kind:"束見本",name:"TEST ONLY 有償束見本 "+suffix,paid:true,count:2}
   const second=success(await rpc("create",b,paid),"unassigned create")
@@ -187,7 +202,7 @@ try {
   ar=await row(a)
   assert(ar?.print_count===12&&ar?.machine_id===jet.machine_id,"Edit failed or changed assignment")
   const generic=await call("/api/schedule/block/"+first.block_id+"/cancel",{method:"PATCH"})
-  assert(generic.status!==200,"Generic cancellation bypass accepted")
+  assert(generic.status===500&&generic.data?.success===false,"Generic cancellation rejection not verified (HTTP "+generic.status+")")
   success(await rpc("cancel",a,{},edit.updated_at),"dedicated cancel")
   assert(!(await row(a)),"Canceled job visible")
   pass("edit / stale rejection / dedicated cancellation")
